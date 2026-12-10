@@ -48,4 +48,107 @@ document.addEventListener("DOMContentLoaded",()=>{
     }catch{status.textContent="Couldn’t open a backup on this device. No Planner data was changed.";}
   });
 },{once:true});
+</script><script>
+(()=>{"use strict";
+ const endpoint="https://cuskrbjngfyffmgpdicu.supabase.co/functions/v1/planner-device-backup";
+ const metaKey="planner-device-private-v1";
+ const re=/^planner-(?:(?:v3|week|notes)-\d{4}-\d{2}-\d{2}|custom-habits|habit-overrides|paused-habits)$/;
+ function init(){
+  const host=document.getElementById("plannerCloudControl")??document.querySelector("#today .top");
+  if(!host||document.getElementById("plannerPrivateBackupButton"))return;
+  const make=(tag,label)=>{const x=document.createElement(tag);if(label)x.textContent=label;return x;};
+  const open=make("button","Private Backup");open.id="plannerPrivateBackupButton";open.type="button";
+  open.style.cssText="margin:3px 0 3px 5px;background:#1c1c1e;border:1px solid #3a3a3c;border-radius:12px;color:#8ab8ff;font:inherit;font-size:13px;padding:8px 11px";
+  const dialog=make("dialog");dialog.style.cssText="width:min(88vw,420px);max-height:85dvh;box-sizing:border-box;background:#111b31;color:#f8fbff;border:1px solid #2b3d62;border-radius:18px;padding:20px;font:inherit";
+  const title=make("h2","Private Planner Backup");
+  const hint=make("p","Link the Planner you normally use on this phone. This makes a private cloud copy of your saved habits, history, and habit notes. It never changes your checkmarks.");
+  const status=make("p");status.setAttribute("role","status");status.setAttribute("aria-live","polite");
+  const form=make("form");form.style.cssText="display:grid;gap:8px";
+  const label=make("label","One-time link code");label.htmlFor="plannerBackupCodeV1";
+  const field=make("input");field.id="plannerBackupCodeV1";field.type="text";field.autocomplete="off";field.autocapitalize="none";field.spellcheck=false;
+  field.style.cssText="width:100%;box-sizing:border-box;min-height:42px;border-radius:8px;background:#0b1220;color:white;border:1px solid #455876;font-size:16px;padding:8px";
+  const start=make("button","Connect and back up");start.type="submit";
+  const sync=make("button","Back up now");sync.type="button";
+  const close=make("button","Close");close.type="button";
+  for(const b of [start,sync,close])b.style.cssText="min-height:40px;border:1px solid #425576;border-radius:9px;background:#182843;color:#f8fbff;font:inherit;padding:8px 12px;margin:4px 4px 0 0";
+  form.append(label,field,start);dialog.append(title,hint,status,form,sync,close);host.append(open);document.body.append(dialog);
+  let busy=false,wait=null,verifiedJSON="",failUntil=0;
+  function read(){try{return JSON.parse(localStorage.getItem(metaKey)||"null")}catch{return null}}
+  function put(state){localStorage.setItem(metaKey,JSON.stringify(state));}
+  function prefs(){const d=read(),linked=!!d?.linked;form.style.display=linked?"none":"grid";sync.hidden=!linked&&!d?.pending;open.title=linked?"This phone is connected":"Set up private backup";if(linked&&d.at&&!status.textContent)status.textContent="Last verified backup: "+new Date(d.at).toLocaleString();}
+  const tell=(s)=>{status.textContent=s;};
+  function setBusy(v){busy=v;start.disabled=v;sync.disabled=v;}
+  function getBackup(){
+   const backup={};
+   for(let i=0;i<localStorage.length;i++){
+    const k=localStorage.key(i);
+    if(!re.test(k||""))continue;
+    const v=localStorage.getItem(k);
+    if(v!=null)backup[k]=JSON.parse(v);
+   }
+   if(!Object.keys(backup).some(k=>k.startsWith("planner-v3-"))){const e=new Error("empty_device");throw e;}
+   return Object.fromEntries(Object.entries(backup).sort(([a],[b])=>a.localeCompare(b)));
+  }
+  async function send(body){
+   const ctrl=new AbortController(), timeout=setTimeout(()=>ctrl.abort(),13500);
+   try{const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},credentials:"omit",cache:"no-store",referrerPolicy:"no-referrer",body:JSON.stringify(body),signal:ctrl.signal});
+    const r=await response.json();
+    if(!response.ok||r.ok!==true){const e=new Error(r.error||"unavailable");e.serial=r.serial;throw e;}
+    return r;
+   }finally{clearTimeout(timeout);}
+  }
+  function success(device,r,backup){
+   put({token:device.token,serial:r.serial,linked:true,at:new Date().toISOString()});
+   verifiedJSON=JSON.stringify(backup);failUntil=0;field.value="";prefs();
+   tell("Backed up "+r.days+" saved "+(r.days===1?"day":"days")+". Automatic backup is on for this device.");
+  }
+  function msg(e){return ({not_authorized:"That code has expired or this device is no longer connected. A new one-time code can reconnect it.",empty_device:"This copy has no saved habit days. Open Planner from the iPhone icon you normally use.",missing_days:"This copy is missing some days from your earlier backup. Nothing was overwritten.",invalid_backup:"This backup couldn’t be read. Nothing on your phone was changed.",out_of_date:"Another copy is newer. The cloud backup wasn’t overwritten."})[e.message]??"Couldn’t confirm the backup yet. Your history is still on this phone.";}
+  form.addEventListener("submit",async(e)=>{
+   e.preventDefault();if(busy)return;
+   const code=field.value.replace(/[\s-]/g,"").toLowerCase();
+   if(!/^[0-9a-f]{48}$/.test(code)){tell("Paste the full one-time code.");return;}
+   setBusy(true);
+   try{
+    const backup=getBackup();
+    const token=Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,"0")).join("");
+    const device={token,serial:0,pending:true};put(device);
+    tell("Connecting this phone…");
+    try{
+      const r=await send({action:"pair",secret:code,new_secret:token,backup});
+      success(device,r,backup);
+    }catch(err){
+      if(["not_authorized","missing_days","invalid_backup","empty_device"].includes(err.message)){localStorage.removeItem(metaKey);throw err;}
+      const r=await send({action:"push",secret:token,serial:1,backup});
+      success(device,r,backup);
+    }
+   }catch(err){tell(msg(err));prefs();}
+   finally{setBusy(false);}
+  });
+  async function push(manual=false){
+   if(busy||(!manual&&(document.hidden||Date.now()<failUntil)))return;
+   const d=read();if(!d?.linked&&!d?.pending)return;
+   setBusy(true);
+   try{
+    const backup=getBackup(),string=JSON.stringify(backup);
+    if(!manual&&string===verifiedJSON)return;
+    const r=await send({action:"push",secret:d.token,serial:(d.serial||0)+1,backup});
+    success(d,r,backup);
+   }catch(err){
+    failUntil=Date.now()+(err.message==="not_authorized"?3600000:30000);
+    if(err.message==="not_authorized"&&manual){localStorage.removeItem(metaKey);prefs();}
+    tell(msg(err));
+   }finally{setBusy(false);}
+  }
+  function schedule(){clearTimeout(wait);wait=setTimeout(()=>push(),850);}
+  sync.addEventListener("click",()=>push(true));
+  close.addEventListener("click",()=>dialog.close());
+  open.addEventListener("click",()=>{prefs();dialog.showModal();});
+  document.addEventListener("click",e=>{if(!dialog.contains(e.target)&&e.target!==open&&read()?.linked)schedule()});
+  window.addEventListener("online",schedule);window.addEventListener("focus",schedule);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)schedule();});
+  setInterval(()=>{if(read()?.linked)schedule();},25000);
+  prefs();if(read()?.linked)schedule();
+ }
+ if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",init,{once:true});else init();
+})();
 </script></body></html>
